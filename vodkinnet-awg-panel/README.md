@@ -39,6 +39,16 @@ sudo ./install.sh 'ПАРОЛЬ_ПАНЕЛИ'
 
 Панель: <http://127.0.0.1:8080> (открывать в браузере на z1-mgmt). Добавь роутер (имя, IP в зоне, внешний `адрес:порт`), нажми «Установить скрипт» и «Проверить связь».
 
+## Установка на OpenBSD
+Тот же код, свой установщик (rc.d вместо systemd):
+```sh
+doas pkg_add git
+git clone --depth 1 https://github.com/beverlypillzz-collab/vodkinnet-rt.git
+cd vodkinnet-rt/vodkinnet-awg-panel
+doas ./install-openbsd.sh 'ПАРОЛЬ_ПАНЕЛИ'
+```
+Служба: `rcctl check|restart awg_panel`, пользователь `_awgpanel`, окружение в `/etc/awg-panel.env`. Обновление: `git pull && doas ./install-openbsd.sh --update`.
+
 ## Обновление
 ```bash
 cd vodkinnet-rt && git pull && cd vodkinnet-awg-panel && sudo ./install.sh --update
