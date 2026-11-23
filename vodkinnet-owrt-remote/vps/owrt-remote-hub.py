@@ -1131,6 +1131,20 @@ def init_db(conn):
     # падает на прежнюю логику сортировки (main первым, дальше по
     # алфавиту) как разумный фолбэк, пока никто ничего не перетаскивал.
     ensure_column(conn, "routers", "sort_order", "integer not null default 0")
+    # VodkinNET: история температуры/нагрузки для статистики роста
+    # температуры во времени (раньше хранился только последний heartbeat в
+    # status_json, историю восстановить было нельзя).
+    conn.execute(
+        """
+        create table if not exists temp_samples (
+            router_id text not null,
+            ts integer not null,
+            temp_c real not null,
+            load1 real,
+            primary key (router_id, ts)
+        )
+        """
+    )
     conn.commit()
 
 
@@ -1348,6 +1362,66 @@ def upsert_router(conn, values):
     return get_router(conn, router_id)
 
 
+TEMP_SAMPLE_INTERVAL = 60
+TEMP_RETENTION_DAYS = 90
+
+
+def parse_temp_c(value):
+    m = re.search(r"-?\d+(?:\.\d+)?", str(value or ""))
+    return float(m.group(0)) if m else None
+
+
+def record_temp_sample(conn, router_id, payload, ts):
+    temp = parse_temp_c(payload.get("temperature"))
+    if temp is None or temp <= 0 or temp > 150:
+        return
+    last = conn.execute("select max(ts) as t from temp_samples where router_id = ?", (router_id,)).fetchone()
+    if last and last["t"] and ts - int(last["t"]) < TEMP_SAMPLE_INTERVAL:
+        return
+    load1 = None
+    m = re.match(r"\s*(\d+(?:\.\d+)?)", str(payload.get("load") or ""))
+    if m:
+        load1 = float(m.group(1))
+    conn.execute(
+        "insert or ignore into temp_samples (router_id, ts, temp_c, load1) values (?, ?, ?, ?)",
+        (router_id, ts, temp, load1),
+    )
+    if ts % 50 < TEMP_SAMPLE_INTERVAL:
+        conn.execute(
+            "delete from temp_samples where ts < ?",
+            (ts - TEMP_RETENTION_DAYS * 86400,),
+        )
+
+
+def temp_stats(rows):
+    if not rows:
+        return {"samples": 0}
+    temps = [r["temp_c"] for r in rows]
+    t0 = rows[0]["ts"]
+    xs = [(r["ts"] - t0) / 3600.0 for r in rows]
+    n = len(rows)
+    slope = None
+    if n >= 2 and xs[-1] > 0:
+        mx = sum(xs) / n
+        mt = sum(temps) / n
+        den = sum((x - mx) ** 2 for x in xs)
+        if den > 0:
+            slope = sum((x - mx) * (t - mt) for x, t in zip(xs, temps)) / den
+    peak = max(rows, key=lambda r: r["temp_c"])
+    return {
+        "samples": n,
+        "from": t0,
+        "to": rows[-1]["ts"],
+        "min_c": round(min(temps), 1),
+        "max_c": round(peak["temp_c"], 1),
+        "max_at": peak["ts"],
+        "avg_c": round(sum(temps) / n, 1),
+        "first_c": round(temps[0], 1),
+        "last_c": round(temps[-1], 1),
+        "trend_c_per_hour": None if slope is None else round(slope, 2),
+    }
+
+
 def heartbeat(conn, payload):
     router_id = clean_router_id(payload.get("id"))
     row = get_router(conn, router_id)
@@ -1396,6 +1470,7 @@ def heartbeat(conn, payload):
             router_id,
         ),
     )
+    record_temp_sample(conn, router_id, payload, ts)
     conn.commit()
     return row_to_router(get_router(conn, router_id))
 
@@ -4252,6 +4327,35 @@ class Handler(BaseHTTPRequestHandler):
             with self.app.conn() as conn:
                 routers = [row_to_router(r) for r in list_router_rows(conn)]
             self.send_json(200, {"routers": routers})
+            return
+        m_temp = re.match(r"^/api/router/([^/]+)/temperature$", path)
+        if m_temp:
+            router_id = clean_router_id(urllib.parse.unquote(m_temp.group(1)))
+            query = self.query()
+            try:
+                hours = max(1, min(int(query.get("hours", ["24"])[0]), TEMP_RETENTION_DAYS * 24))
+            except ValueError:
+                hours = 24
+            since = now_ts() - hours * 3600
+            with self.app.conn() as conn:
+                rows = conn.execute(
+                    "select ts, temp_c, load1 from temp_samples where router_id = ? and ts >= ? order by ts",
+                    (router_id, since),
+                ).fetchall()
+            if query.get("format", [""])[0] == "csv":
+                lines = ["time,ts,temp_c,load1"]
+                for r in rows:
+                    lines.append("%s,%d,%s,%s" % (
+                        dt.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                        r["ts"], r["temp_c"], "" if r["load1"] is None else r["load1"]))
+                self.send_text(200, "\n".join(lines) + "\n", "text/csv; charset=utf-8")
+                return
+            self.send_json(200, {
+                "router_id": router_id,
+                "hours": hours,
+                "stats": temp_stats(rows),
+                "samples": [{"ts": r["ts"], "temp_c": r["temp_c"], "load1": r["load1"]} for r in rows],
+            })
             return
         if path == "/api/sessions":
             self.send_json(200, {"sessions": list_hub_sessions(self.current_session_token())})
