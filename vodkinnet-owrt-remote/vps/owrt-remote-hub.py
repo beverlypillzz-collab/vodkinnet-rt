@@ -1145,6 +1145,27 @@ def init_db(conn):
         )
         """
     )
+    ensure_column(conn, "temp_samples", "ram_avail_kb", "integer")
+    ensure_column(conn, "temp_samples", "ram_total_kb", "integer")
+    # VodkinNET: журнал событий связи роутеров (когда пропал / вернулся).
+    # kind: baseline (начало наблюдения, роутер на связи), offline, online.
+    # ts для offline = время ПОСЛЕДНЕГО heartbeat (точное время потери связи,
+    # с точностью до интервала heartbeat), detected_at = когда Hub это заметил.
+    conn.execute(
+        """
+        create table if not exists router_events (
+            id integer primary key autoincrement,
+            router_id text not null,
+            ts integer not null,
+            detected_at integer not null,
+            kind text not null,
+            downtime_s integer,
+            rebooted integer,
+            snapshot text not null default '{}'
+        )
+        """
+    )
+    conn.execute("create index if not exists router_events_idx on router_events (router_id, ts)")
     conn.commit()
 
 
@@ -1362,6 +1383,147 @@ def upsert_router(conn, values):
     return get_router(conn, router_id)
 
 
+EVENT_SNAPSHOT_KEYS = ("temperature", "uptime", "load", "memory", "flash", "xray", "ssh", "service", "release", "model")
+EVENT_RETENTION_DAYS = 365
+MONITOR_INTERVAL = 15
+
+
+def row_is_online(row, now):
+    try:
+        status = json.loads(row["status_json"] or "{}")
+    except json.JSONDecodeError:
+        status = {}
+    last_seen = row["last_seen"]
+    enabled = str(status.get("service") or "").lower() != "disabled"
+    return bool(last_seen and enabled and now - int(last_seen) <= ONLINE_AFTER_SECONDS), status
+
+
+def check_router_events(conn, known, now=None):
+    """Сравнивает текущее состояние роутеров с прошлым и пишет переходы в router_events."""
+    now = now or now_ts()
+    for row in conn.execute("select * from routers").fetchall():
+        rid = row["id"]
+        online, status = row_is_online(row, now)
+        snap = json.dumps({k: status.get(k) for k in EVENT_SNAPSHOT_KEYS if status.get(k) not in (None, "")}, ensure_ascii=False)
+        prev = known.get(rid)
+        if prev is None:
+            known[rid] = online
+            if online:
+                conn.execute(
+                    "insert into router_events (router_id, ts, detected_at, kind, snapshot) values (?, ?, ?, 'baseline', ?)",
+                    (rid, int(row["last_seen"] or now), now, snap),
+                )
+            elif row["last_seen"]:
+                conn.execute(
+                    "insert into router_events (router_id, ts, detected_at, kind, snapshot) values (?, ?, ?, 'offline', ?)",
+                    (rid, int(row["last_seen"]), now, snap),
+                )
+            continue
+        if prev and not online:
+            conn.execute(
+                "insert into router_events (router_id, ts, detected_at, kind, snapshot) values (?, ?, ?, 'offline', ?)",
+                (rid, int(row["last_seen"] or now), now, snap),
+            )
+            known[rid] = False
+        elif not prev and online:
+            off = conn.execute(
+                "select ts from router_events where router_id = ? and kind = 'offline' order by ts desc limit 1",
+                (rid,),
+            ).fetchone()
+            downtime = None
+            rebooted = None
+            ts_on = int(row["last_seen"] or now)
+            if off:
+                downtime = max(0, ts_on - int(off["ts"]))
+                try:
+                    # uptime меньше длительности простоя => роутер перезагружался (питание/краш)
+                    rebooted = 1 if int(status.get("uptime") or 0) < downtime else 0
+                except (TypeError, ValueError):
+                    rebooted = None
+            conn.execute(
+                "insert into router_events (router_id, ts, detected_at, kind, downtime_s, rebooted, snapshot) values (?, ?, ?, 'online', ?, ?, ?)",
+                (rid, ts_on, now, downtime, rebooted, snap),
+            )
+            known[rid] = True
+    conn.execute("delete from router_events where ts < ?", (now - EVENT_RETENTION_DAYS * 86400,))
+    conn.commit()
+
+
+def seed_known_states(conn):
+    known = {}
+    for row in conn.execute(
+        "select router_id, kind from router_events where id in (select max(id) from router_events group by router_id)"
+    ).fetchall():
+        known[row["router_id"]] = row["kind"] != "offline"
+    return known
+
+
+def router_monitor_loop(app):
+    # Пауза после старта Hub: роутеры должны успеть прислать heartbeat, иначе
+    # рестарт Hub выглядел бы как массовое "отключение" всего флота.
+    time.sleep(ONLINE_AFTER_SECONDS + 30)
+    with app.conn() as conn:
+        known = seed_known_states(conn)
+    while True:
+        try:
+            with app.conn() as conn:
+                check_router_events(conn, known)
+        except Exception as exc:  # монитор не должен падать
+            print(f"router monitor error: {exc}", file=sys.stderr)
+        time.sleep(MONITOR_INTERVAL)
+
+
+def router_availability(conn, router_id, since, now):
+    evs = conn.execute(
+        "select ts, kind from router_events where router_id = ? and ts <= ? order by ts, id",
+        (router_id, now),
+    ).fetchall()
+    state = None
+    start = None
+    down = 0
+    count = 0
+    longest = 0
+    last_off = None
+    for e in evs:
+        if e["ts"] < since:
+            state = e["kind"] != "offline"
+            if not state:
+                last_off = e["ts"]
+            continue
+        if start is None:
+            start = since if state is not None else e["ts"]
+            if state is False:
+                last_off = since
+        if e["kind"] == "offline":
+            if state is not False:
+                count += 1
+                last_off = e["ts"]
+            state = False
+        else:
+            if state is False and last_off is not None:
+                d = e["ts"] - max(last_off, since)
+                down += d
+                longest = max(longest, d)
+            state = True
+    if start is None:
+        start = since if state is not None else None
+    if state is False and last_off is not None:
+        d = now - max(last_off, since)
+        down += d
+        longest = max(longest, d)
+    if start is None:
+        return {"observed_s": 0}
+    observed = max(1, now - start)
+    return {
+        "observed_s": observed,
+        "offline_events": count,
+        "downtime_s": down,
+        "longest_outage_s": longest,
+        "availability_pct": round(100.0 * (observed - down) / observed, 2),
+        "currently_online": state,
+    }
+
+
 TEMP_SAMPLE_INTERVAL = 60
 TEMP_RETENTION_DAYS = 90
 
@@ -1382,9 +1544,13 @@ def record_temp_sample(conn, router_id, payload, ts):
     m = re.match(r"\s*(\d+(?:\.\d+)?)", str(payload.get("load") or ""))
     if m:
         load1 = float(m.group(1))
+    ram_avail = ram_total = None
+    m = re.match(r"\s*(\d+)\s*/\s*(\d+)", str(payload.get("memory") or ""))
+    if m:
+        ram_avail, ram_total = int(m.group(1)), int(m.group(2))
     conn.execute(
-        "insert or ignore into temp_samples (router_id, ts, temp_c, load1) values (?, ?, ?, ?)",
-        (router_id, ts, temp, load1),
+        "insert or ignore into temp_samples (router_id, ts, temp_c, load1, ram_avail_kb, ram_total_kb) values (?, ?, ?, ?, ?, ?)",
+        (router_id, ts, temp, load1, ram_avail, ram_total),
     )
     if ts % 50 < TEMP_SAMPLE_INTERVAL:
         conn.execute(
@@ -4328,6 +4494,66 @@ class Handler(BaseHTTPRequestHandler):
                 routers = [row_to_router(r) for r in list_router_rows(conn)]
             self.send_json(200, {"routers": routers})
             return
+        if path in ("/api/events", "/api/stats"):
+            query = self.query()
+            try:
+                hours = max(1, min(int(query.get("hours", ["168"])[0]), 24 * 365))
+            except ValueError:
+                hours = 168
+            only = query.get("router", [""])[0]
+            now = now_ts()
+            since = now - hours * 3600
+            with self.app.conn() as conn:
+                names = {r["id"]: r["name"] for r in conn.execute("select id, name from routers").fetchall()}
+                ids = [only] if only else list(names)
+                if path == "/api/events":
+                    q = "select * from router_events where ts >= ?" + (" and router_id = ?" if only else "") + " order by ts desc"
+                    rows = conn.execute(q, (since, only) if only else (since,)).fetchall()
+                    events = []
+                    for r in rows:
+                        try:
+                            snap = json.loads(r["snapshot"] or "{}")
+                        except json.JSONDecodeError:
+                            snap = {}
+                        events.append({
+                            "router_id": r["router_id"], "name": names.get(r["router_id"], ""),
+                            "kind": r["kind"], "ts": r["ts"],
+                            "time": dt.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                            "detected_at": r["detected_at"], "downtime_s": r["downtime_s"],
+                            "rebooted": None if r["rebooted"] is None else bool(r["rebooted"]),
+                            "temperature": snap.get("temperature"), "uptime": snap.get("uptime"),
+                            "load": snap.get("load"), "memory": snap.get("memory"),
+                            "xray": snap.get("xray"), "ssh": snap.get("ssh"),
+                        })
+                    if query.get("format", [""])[0] == "csv":
+                        cols = ["time", "router_id", "name", "kind", "downtime_s", "rebooted", "temperature", "uptime", "load", "memory", "xray", "ssh"]
+                        def cell(v):
+                            v = "" if v is None else str(v)
+                            return '"' + v.replace('"', '""') + '"' if any(c in v for c in ',"\n') else v
+                        lines = [",".join(cols)] + [",".join(cell(e[c]) for c in cols) for e in events]
+                        self.send_text(200, "\n".join(lines) + "\n", "text/csv; charset=utf-8")
+                        return
+                    self.send_json(200, {"hours": hours, "events": events})
+                    return
+                stats = []
+                for rid in ids:
+                    smp = conn.execute(
+                        "select ts, temp_c, load1, ram_avail_kb, ram_total_kb from temp_samples where router_id = ? and ts >= ? order by ts",
+                        (rid, since),
+                    ).fetchall()
+                    ram = [100.0 * (1 - r["ram_avail_kb"] / r["ram_total_kb"]) for r in smp if r["ram_total_kb"]]
+                    loads = [r["load1"] for r in smp if r["load1"] is not None]
+                    stats.append({
+                        "router_id": rid, "name": names.get(rid, ""),
+                        "connectivity": router_availability(conn, rid, since, now),
+                        "temperature": temp_stats(smp),
+                        "load1_avg": round(sum(loads) / len(loads), 2) if loads else None,
+                        "load1_max": round(max(loads), 2) if loads else None,
+                        "ram_used_pct_avg": round(sum(ram) / len(ram), 1) if ram else None,
+                        "ram_used_pct_max": round(max(ram), 1) if ram else None,
+                    })
+                self.send_json(200, {"hours": hours, "generated_at": now, "routers": stats})
+            return
         m_temp = re.match(r"^/api/router/([^/]+)/temperature$", path)
         if m_temp:
             router_id = clean_router_id(urllib.parse.unquote(m_temp.group(1)))
@@ -5245,6 +5471,7 @@ def cmd_serve(args):
     with app.conn():
         pass
     record_hub_start_event()
+    threading.Thread(target=router_monitor_loop, args=(app,), daemon=True).start()
     auth = load_auth()
     # VodkinNET: the primary raw port (default 8088) carries the unauthenticated
     # health endpoint and the plain-HTTP app. It must never be reachable from the
