@@ -1166,6 +1166,22 @@ def init_db(conn):
         """
     )
     conn.execute("create index if not exists router_events_idx on router_events (router_id, ts)")
+    # VodkinNET: задачи смены серверов podkop (см. podkop_create_task).
+    conn.execute(
+        """
+        create table if not exists podkop_tasks (
+            id integer primary key autoincrement,
+            router_id text not null,
+            section text not null,
+            links_json text not null,
+            status text not null default 'pending',
+            result text,
+            created_at integer not null,
+            updated_at integer not null
+        )
+        """
+    )
+    conn.execute("create index if not exists podkop_tasks_idx on podkop_tasks (router_id, id)")
     conn.commit()
 
 
@@ -1184,6 +1200,204 @@ def reorder_routers(conn, ordered_ids):
         clean_id = clean_router_id(router_id)
         conn.execute("update routers set sort_order = ? where id = ?", (index, clean_id))
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# VodkinNET: смена серверов podkop на роутере из карточки Hub.
+# Hub кладёт задачу в podkop_tasks, отдаёт её агенту в ответе на heartbeat
+# (podkop_task), агент применяет и в следующем heartbeat присылает podkop_result.
+# ---------------------------------------------------------------------------
+PODKOP_EDITABLE_MODES = ("url", "selector", "urltest")
+PODKOP_LINK_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "socks4://", "socks5://")
+PODKOP_MAX_LINKS = 50
+PODKOP_TASK_TTL = 3600  # неподхваченная за час задача считается просроченной
+
+
+def validate_podkop_links(links, mode):
+    """Возвращает (список ссылок, None) или (None, текст ошибки)."""
+    if mode not in PODKOP_EDITABLE_MODES:
+        return None, f"режим '{mode}' нельзя менять из Hub (только url/selector/urltest)"
+    if not isinstance(links, list):
+        return None, "links должен быть списком"
+    out = []
+    for raw in links:
+        if not isinstance(raw, str):
+            return None, "ссылка должна быть строкой"
+        link = raw.strip()
+        if not link:
+            continue
+        if not link.startswith(PODKOP_LINK_SCHEMES) or len(link) <= link.index("://") + 3:
+            return None, f"неподдерживаемая ссылка: {link[:40]}"
+        if len(link) > 4096:
+            return None, "ссылка длиннее 4096 символов"
+        if re.search(r"[\s\x00-\x1f\x7f'\"\\]", link):
+            return None, f"в ссылке пробелы/кавычки/спецсимволы: {link[:40]}"
+        if link in out:
+            continue
+        out.append(link)
+    if not out:
+        return None, "пустой список серверов"
+    if mode == "url" and len(out) != 1:
+        return None, "в режиме url нужна ровно одна ссылка"
+    if len(out) > PODKOP_MAX_LINKS:
+        return None, f"слишком много ссылок (максимум {PODKOP_MAX_LINKS})"
+    return out, None
+
+
+def podkop_state(status):
+    pk = status.get("podkop") if isinstance(status, dict) else None
+    if not isinstance(pk, dict):
+        return {"installed": False, "reported": False, "sections": []}
+    sections = []
+    for sec in pk.get("sections") or []:
+        if not isinstance(sec, dict) or not sec.get("name"):
+            continue
+        mode = str(sec.get("mode") or "")
+        ctype = str(sec.get("connection_type") or "")
+        sections.append({
+            "name": str(sec["name"]),
+            "connection_type": ctype,
+            "mode": mode,
+            "links": [str(x) for x in (sec.get("links") or [])],
+            "editable": ctype == "proxy" and mode in PODKOP_EDITABLE_MODES,
+        })
+    return {"installed": bool(pk.get("installed")), "reported": True, "sections": sections}
+
+
+def podkop_task_row(row):
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "section": row["section"],
+        "links": json.loads(row["links_json"] or "[]"),
+        "status": row["status"],
+        "result": row["result"] or "",
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def podkop_create_task(conn, router_id, section, links):
+    now = now_ts()
+    conn.execute(
+        "update podkop_tasks set status = 'cancelled', result = 'заменена новой задачей', updated_at = ? "
+        "where router_id = ? and status = 'pending'",
+        (now, router_id),
+    )
+    cur = conn.execute(
+        "insert into podkop_tasks (router_id, section, links_json, status, created_at, updated_at) "
+        "values (?, ?, ?, 'pending', ?, ?)",
+        (router_id, section, json.dumps(links, ensure_ascii=False), now, now),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def podkop_pending_task(conn, router_id):
+    now = now_ts()
+    conn.execute(
+        "update podkop_tasks set status = 'expired', result = 'роутер не забрал задачу вовремя', updated_at = ? "
+        "where router_id = ? and status = 'pending' and created_at < ?",
+        (now, router_id, now - PODKOP_TASK_TTL),
+    )
+    return conn.execute(
+        "select * from podkop_tasks where router_id = ? and status = 'pending' order by id desc limit 1",
+        (router_id,),
+    ).fetchone()
+
+
+def podkop_apply_result(conn, router_id, result):
+    if not isinstance(result, dict):
+        return
+    try:
+        task_id = int(result.get("id"))
+    except (TypeError, ValueError):
+        return
+    status = "applied" if result.get("ok") is True else "failed"
+    conn.execute(
+        "update podkop_tasks set status = ?, result = ?, updated_at = ? "
+        "where id = ? and router_id = ? and status in ('pending', 'cancelled', 'expired')",
+        (status, str(result.get("msg") or "")[:500], now_ts(), task_id, router_id),
+    )
+
+
+PODKOP_PAGE_HTML = r"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Podkop · __ROUTER_NAME__</title>
+<style>
+:root{color-scheme:dark;--bg:#0a0603;--panel:rgba(19,14,32,.92);--text:#f7f2ff;--muted:#b9adc9;--line:rgba(169,126,255,.28);--accent:#ff6a00;--green:#22c55e;--red:#fb7185;--amber:#f59e0b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif;padding:16px}
+.wrap{max-width:900px;margin:0 auto}a{color:var(--accent)}h1{font-size:20px;margin:8px 0 4px}.muted{color:var(--muted);font-size:13px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin:14px 0}
+textarea{width:100%;min-height:130px;background:#0d0a16;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;font:12px/1.5 ui-monospace,monospace;resize:vertical}
+button{background:var(--accent);color:#000;border:0;border-radius:8px;padding:9px 16px;font-weight:600;cursor:pointer}button:disabled{opacity:.5;cursor:default}
+.tag{display:inline-block;border:1px solid var(--line);border-radius:6px;padding:1px 8px;font-size:12px;margin-right:6px}
+.ok{color:var(--green)}.bad{color:var(--red)}.wait{color:var(--amber)}#msg{min-height:22px;margin-top:8px}
+</style></head><body><div class="wrap">
+<a href="/">← к роутерам</a>
+<h1>Podkop · __ROUTER_NAME__</h1>
+<div class="muted">ID: __ROUTER_ID__ · по одной ссылке в строке. Агент применит их на роутере и перезапустит podkop; при ошибке вернёт прежний конфиг.</div>
+<div id="state" class="muted"></div>
+<div id="sections"></div>
+<div id="task" class="card" style="display:none"></div>
+</div>
+<script>
+const RID = __ROUTER_ID_JSON__;
+const api = '/api/router/' + encodeURIComponent(RID) + '/podkop';
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let editing = false;
+async function load(force) {
+  const res = await fetch(api, {credentials: 'same-origin'});
+  if (!res.ok) { document.getElementById('state').textContent = 'Ошибка загрузки: ' + res.status; return; }
+  const d = await res.json();
+  document.getElementById('state').innerHTML = d.online ? '<span class="ok">роутер на связи</span>' : '<span class="bad">роутер офлайн — задача применится, когда он выйдет на связь (в течение часа)</span>';
+  if (!d.installed) { document.getElementById('sections').innerHTML = '<div class="card">' + (d.reported ? 'podkop на роутере не найден.' : 'Агент ещё не прислал данные о podkop — обновите агент на роутере (owrt-remote update) и подождите минуту.') + '</div>'; renderTask(d.task); return; }
+  if (!editing || force) {
+    document.getElementById('sections').innerHTML = d.sections.map(s => `
+      <div class="card"><div><b>${esc(s.name)}</b> <span class="tag">${esc(s.connection_type || '—')}</span><span class="tag">${esc(s.mode || '—')}</span></div>
+      ${s.editable ? `<textarea data-sec="${esc(s.name)}" spellcheck="false">${esc(s.links.join('\n'))}</textarea>
+      <div style="margin-top:8px"><button data-save="${esc(s.name)}">Применить на роутере</button></div>`
+      : `<div class="muted" style="margin-top:6px">Эту секцию нельзя менять из Hub (нужен connection_type=proxy и режим url/selector/urltest).</div>`}
+      </div>`).join('') || '<div class="card">В podkop нет секций.</div>';
+    document.querySelectorAll('textarea').forEach(t => t.addEventListener('input', () => { editing = true; }));
+    document.querySelectorAll('[data-save]').forEach(b => b.addEventListener('click', () => save(b.dataset.save, b)));
+  }
+  renderTask(d.task);
+}
+function renderTask(t) {
+  const el = document.getElementById('task');
+  if (!t) { el.style.display = 'none'; return; }
+  const map = {pending: ['wait', 'ожидает роутер…'], applied: ['ok', 'применено'], failed: ['bad', 'ошибка'], cancelled: ['muted', 'отменена'], expired: ['bad', 'просрочена']};
+  const [cls, label] = map[t.status] || ['muted', t.status];
+  el.style.display = '';
+  el.innerHTML = `Последняя задача #${t.id} · секция <b>${esc(t.section)}</b> · <span class="${cls}">${label}</span> ${t.result ? '— ' + esc(t.result) : ''}`;
+}
+async function save(sec, btn) {
+  const ta = document.querySelector('textarea[data-sec="' + sec + '"]');
+  const links = ta.value.split('\n').map(x => x.trim()).filter(Boolean);
+  if (!confirm('Заменить серверы секции «' + sec + '» на роутере (' + links.length + ' шт.) и перезапустить podkop?')) return;
+  btn.disabled = true;
+  const res = await fetch(api, {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({section: sec, links})});
+  const d = await res.json().catch(() => ({}));
+  btn.disabled = false;
+  if (!res.ok || !d.ok) { alert(d.error || ('Ошибка ' + res.status)); return; }
+  editing = false;
+  load(true);
+}
+load(true);
+setInterval(() => load(false), 4000);
+</script></body></html>"""
+
+
+def podkop_page_html(row):
+    router_id = row["id"]
+    return (
+        PODKOP_PAGE_HTML
+        .replace("__ROUTER_NAME__", html.escape(row["name"] or router_id))
+        .replace("__ROUTER_ID_JSON__", json.dumps(router_id).replace("<", "\\u003c"))
+        .replace("__ROUTER_ID__", html.escape(router_id))
+    )
 
 
 def get_router(conn, router_id):
@@ -1248,6 +1462,7 @@ def row_to_router(row):
     data["access_url"] = f"/access/{urllib.parse.quote(data['id'])}/"
     data["ssh_url"] = f"/ssh/{urllib.parse.quote(data['id'])}/"
     data["config_url"] = f"/router/{urllib.parse.quote(data['id'])}/config"
+    data["podkop_url"] = f"/router/{urllib.parse.quote(data['id'])}/podkop"
     data["xray_client_url"] = f"/router/{urllib.parse.quote(data['id'])}/xray-client.json"
     data.pop("status_json", None)
     return data
@@ -1637,6 +1852,7 @@ def heartbeat(conn, payload):
         ),
     )
     record_temp_sample(conn, router_id, payload, ts)
+    podkop_apply_result(conn, router_id, payload.get("podkop_result"))
     conn.commit()
     return row_to_router(get_router(conn, router_id))
 
@@ -2443,6 +2659,7 @@ function render(list) {{
       <div class="actions">
         ${{adminButton}}
         ${{sshButton}}
+        ${{(r.status && r.status.podkop && r.status.podkop.installed) ? `<a class="btn" href="${{escapeAttr(r.podkop_url)}}">Podkop</a>` : ''}}
         <a class="btn" href="${{escapeAttr(r.config_url)}}">OpenWrt config</a>
         <a class="btn" href="${{escapeAttr(r.xray_client_url)}}">Client JSON</a>
         <button class="btn" data-delete="${{escapeAttr(r.id)}}">Удалить</button>
@@ -4554,6 +4771,22 @@ class Handler(BaseHTTPRequestHandler):
                     })
                 self.send_json(200, {"hours": hours, "generated_at": now, "routers": stats})
             return
+        m_podkop = re.match(r"^/api/router/([^/]+)/podkop$", path)
+        if m_podkop:
+            router_id = clean_router_id(urllib.parse.unquote(m_podkop.group(1)))
+            with self.app.conn() as conn:
+                row = get_router(conn, router_id)
+                if not row:
+                    self.send_json(404, {"ok": False, "error": "router not found"})
+                    return
+                podkop_pending_task(conn, router_id)
+                conn.commit()
+                last = conn.execute("select * from podkop_tasks where router_id = ? order by id desc limit 1", (router_id,)).fetchone()
+            online, status = row_is_online(row, now_ts())
+            state = podkop_state(status)
+            state.update({"ok": True, "online": online, "task": podkop_task_row(last)})
+            self.send_json(200, state)
+            return
         m_temp = re.match(r"^/api/router/([^/]+)/temperature$", path)
         if m_temp:
             router_id = clean_router_id(urllib.parse.unquote(m_temp.group(1)))
@@ -4653,7 +4886,12 @@ class Handler(BaseHTTPRequestHandler):
                     payload["id"] = matched_router_id
                 with self.app.conn() as conn:
                     router = heartbeat(conn, payload)
-                self.send_json(200, {"ok": True, "router": router})
+                    task = podkop_pending_task(conn, router["id"] if isinstance(router, dict) and router.get("id") else clean_router_id(payload.get("id")))
+                    conn.commit()
+                response = {"ok": True, "router": router}
+                if task:
+                    response["podkop_task"] = {"id": task["id"], "section": task["section"], "links": json.loads(task["links_json"])}
+                self.send_json(200, response)
             except Exception as exc:
                 self.log_message("heartbeat error: %s", exc)
                 self.send_json(400, {"ok": False, "error": str(exc)})
@@ -4778,6 +5016,36 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_text(400, str(exc))
             return
+        m_podkop = re.match(r"^/api/router/([^/]+)/podkop$", path)
+        if m_podkop:
+            router_id = clean_router_id(urllib.parse.unquote(m_podkop.group(1)))
+            try:
+                payload = self.read_payload()
+            except Exception:
+                self.send_json(400, {"ok": False, "error": "некорректный JSON"})
+                return
+            section = str(payload.get("section") or "")
+            with self.app.conn() as conn:
+                row = get_router(conn, router_id)
+                if not row:
+                    self.send_json(404, {"ok": False, "error": "router not found"})
+                    return
+                _, status = row_is_online(row, now_ts())
+                state = podkop_state(status)
+                sec = next((x for x in state["sections"] if x["name"] == section), None)
+                if not state["installed"] or not sec:
+                    self.send_json(400, {"ok": False, "error": "такой секции podkop у роутера нет (агент мог ещё не прислать данные)"})
+                    return
+                if not sec["editable"]:
+                    self.send_json(400, {"ok": False, "error": "секцию нельзя менять из Hub (нужен connection_type=proxy и режим url/selector/urltest)"})
+                    return
+                links, err = validate_podkop_links(payload.get("links"), sec["mode"])
+                if err:
+                    self.send_json(400, {"ok": False, "error": err})
+                    return
+                task_id = podkop_create_task(conn, router_id, section, links)
+            self.send_json(200, {"ok": True, "task_id": task_id})
+            return
         if path == "/api/router/reorder":
             payload = self.read_payload()
             order_raw = payload.get("order", "")
@@ -4813,6 +5081,9 @@ class Handler(BaseHTTPRequestHandler):
         hub_url = self.app.public_url or f"http://{self.headers.get('Host')}"
         if asset == "config":
             self.send_text(200, make_openwrt_config(row, hub_url))
+            return
+        if asset == "podkop":
+            self.send_bytes(200, podkop_page_html(row).encode("utf-8"), "text/html; charset=utf-8")
             return
         if asset == "xray-client.json":
             self.send_json(200, make_router_xray_config(row))

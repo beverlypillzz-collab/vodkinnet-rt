@@ -43,6 +43,10 @@ ROLLBACK_LOG="/etc/owrt-remote-rollback.log"
 # 3 строки: unix-время, старый admin_host, старый admin_port (значения
 # ДО изменения, чтобы было куда откатывать).
 CONFIG_MARKER="/etc/owrt-remote-config-pending"
+# Смена серверов podkop из Hub: id последней обработанной задачи (во flash,
+# пишется только при смене серверов) и результат, ждущий отправки в Hub (tmpfs).
+PODKOP_LAST_ID="/etc/owrt-remote-podkop-last-id"
+PODKOP_RESULT="/tmp/owrt-remote-podkop-result.json"
 
 log() {
 	printf '%s\n' "$*" >&2
@@ -709,7 +713,9 @@ heartbeat_json() {
   "temperature": $(json_string "$(temperature_text)"),
   "xray": $(json_string "$xray_state"),
   "ssh": $(json_string "$ssh_state"),
-  "service": $(json_string "$service_state")
+  "service": $(json_string "$service_state"),
+  "podkop": $(podkop_json),
+  "podkop_result": $(podkop_result_json)
 }
 EOF
 }
@@ -960,12 +966,198 @@ update_agent() {
 	/etc/init.d/owrt-remote restart
 }
 
+# ---------------------------------------------------------------------------
+# podkop: чтение и смена серверов подключения (задачи приходят из Hub)
+# ---------------------------------------------------------------------------
+
+podkop_installed() {
+	command -v uci >/dev/null 2>&1 && [ -f /etc/config/podkop ]
+}
+
+podkop_sections() {
+	uci -q show podkop 2>/dev/null | sed -n 's/^podkop\.\([A-Za-z0-9_]*\)=section$/\1/p'
+}
+
+# Имя опции со ссылками для режима: url / selector / urltest.
+podkop_links_option() {
+	case "$1" in
+		url) printf 'proxy_string' ;;
+		selector) printf 'selector_proxy_links' ;;
+		urltest) printf 'urltest_proxy_links' ;;
+		*) return 1 ;;
+	esac
+}
+
+podkop_section_links() {
+	local sec opt
+	sec="$1"
+	opt="$(podkop_links_option "$2")" || return 0
+	uci -q get "podkop.$sec.$opt" 2>/dev/null | tr ' ' '\n' | sed '/^$/d'
+}
+
+podkop_json() {
+	local sec mode ctype first_sec first_link links link
+	if ! podkop_installed; then
+		printf '{"installed": false}'
+		return
+	fi
+	printf '{"installed": true, "sections": ['
+	first_sec=1
+	for sec in $(podkop_sections); do
+		mode="$(uci -q get "podkop.$sec.proxy_config_type" 2>/dev/null || true)"
+		ctype="$(uci -q get "podkop.$sec.connection_type" 2>/dev/null || true)"
+		[ "$first_sec" = 1 ] || printf ','
+		first_sec=0
+		printf '{"name": %s, "connection_type": %s, "mode": %s, "links": [' \
+			"$(json_string "$sec")" "$(json_string "$ctype")" "$(json_string "$mode")"
+		first_link=1
+		links="$(podkop_section_links "$sec" "$mode")"
+		# цикл без pipe: в ash pipe запускает подоболочку и first_link не сохранился бы
+		while IFS= read -r link; do
+			[ -n "$link" ] || continue
+			[ "$first_link" = 1 ] || printf ','
+			first_link=0
+			json_string "$link"
+		done <<PODKOP_LINKS_EOF
+$links
+PODKOP_LINKS_EOF
+		printf ']}'
+	done
+	printf ']}'
+}
+
+podkop_result_json() {
+	if [ -s "$PODKOP_RESULT" ]; then
+		cat "$PODKOP_RESULT"
+	else
+		printf 'null'
+	fi
+}
+
+podkop_write_result() {
+	printf '{"id": %s, "ok": %s, "msg": %s}' \
+		"$(safe_num "$1" 0)" "$2" "$(json_string "$3")" >"$PODKOP_RESULT"
+}
+
+podkop_valid_link() {
+	case "$1" in
+		vless://?*|vmess://?*|trojan://?*|ss://?*|hysteria2://?*|hy2://?*|socks4://?*|socks5://?*) ;;
+		*) return 1 ;;
+	esac
+	[ "${#1}" -le 4096 ] || return 1
+	# пробелы, кавычки, обратный слэш, управляющие символы в ссылке недопустимы
+	case "$1" in
+		*[[:space:]]*|*[[:cntrl:]]*|*\'*|*\"*|*\\*) return 1 ;;
+	esac
+	return 0
+}
+
+podkop_apply_task() {
+	local tid sec links mode ctype opt link count bak first
+	tid="$1"
+	sec="$2"
+	links="$3"
+
+	podkop_installed || { podkop_write_result "$tid" false "podkop не установлен на роутере"; return; }
+	case "$sec" in
+		''|*[!A-Za-z0-9_]*) podkop_write_result "$tid" false "недопустимое имя секции"; return ;;
+	esac
+	[ "$(uci -q get "podkop.$sec" 2>/dev/null)" = "section" ] || {
+		podkop_write_result "$tid" false "секции podkop '$sec' нет на роутере"
+		return
+	}
+	ctype="$(uci -q get "podkop.$sec.connection_type" 2>/dev/null || true)"
+	[ "$ctype" = "proxy" ] || {
+		podkop_write_result "$tid" false "секция '$sec' не в режиме proxy (connection_type=$ctype)"
+		return
+	}
+	mode="$(uci -q get "podkop.$sec.proxy_config_type" 2>/dev/null || true)"
+	opt="$(podkop_links_option "$mode")" || {
+		podkop_write_result "$tid" false "режим '$mode' нельзя менять из Hub (только url/selector/urltest)"
+		return
+	}
+
+	count=0
+	first=""
+	while IFS= read -r link; do
+		[ -n "$link" ] || continue
+		podkop_valid_link "$link" || {
+			podkop_write_result "$tid" false "некорректная ссылка: $(printf '%s' "$link" | cut -c1-40)..."
+			return
+		}
+		[ -n "$first" ] || first="$link"
+		count=$((count + 1))
+	done <<PODKOP_LINKS_EOF
+$links
+PODKOP_LINKS_EOF
+	[ "$count" -ge 1 ] || { podkop_write_result "$tid" false "пустой список серверов"; return; }
+	if [ "$mode" = "url" ] && [ "$count" -ne 1 ]; then
+		podkop_write_result "$tid" false "в режиме url нужна ровно одна ссылка"
+		return
+	fi
+
+	bak="/tmp/owrt-remote-podkop.bak.$$"
+	uci -q export podkop >"$bak" 2>/dev/null || {
+		podkop_write_result "$tid" false "не смог сделать бэкап /etc/config/podkop"
+		rm -f "$bak"
+		return
+	}
+
+	uci -q delete "podkop.$sec.$opt" 2>/dev/null || true
+	if [ "$mode" = "url" ]; then
+		uci set "podkop.$sec.$opt=$first"
+	else
+		while IFS= read -r link; do
+			[ -n "$link" ] || continue
+			uci add_list "podkop.$sec.$opt=$link"
+		done <<PODKOP_LINKS_EOF
+$links
+PODKOP_LINKS_EOF
+	fi
+
+	if uci commit podkop && /etc/init.d/podkop restart >/dev/null 2>&1; then
+		rm -f "$bak"
+		log "podkop: серверы секции $sec обновлены из Hub (задача $tid, $count шт.)"
+		podkop_write_result "$tid" true "применено: $count сервер(ов), podkop перезапущен"
+		return
+	fi
+
+	# откат на прежний конфиг
+	uci -q revert podkop 2>/dev/null || true
+	uci -q import podkop <"$bak" 2>/dev/null && uci -q commit podkop 2>/dev/null
+	/etc/init.d/podkop restart >/dev/null 2>&1 || true
+	rm -f "$bak"
+	log "podkop: ошибка применения задачи $tid, конфиг восстановлен"
+	podkop_write_result "$tid" false "ошибка применения/перезапуска podkop, прежний конфиг восстановлен"
+}
+
+podkop_handle_response() {
+	local resp tid sec links last
+	resp="$1"
+	[ -n "$resp" ] || return 0
+	command -v jsonfilter >/dev/null 2>&1 || return 0
+	tid="$(jsonfilter -s "$resp" -e '@.podkop_task.id' 2>/dev/null || true)"
+	[ -n "$tid" ] || return 0
+	case "$tid" in *[!0-9]*) return 0 ;; esac
+	last="$(cat "$PODKOP_LAST_ID" 2>/dev/null || true)"
+	[ "$tid" = "$last" ] && return 0
+	sec="$(jsonfilter -s "$resp" -e '@.podkop_task.section' 2>/dev/null || true)"
+	links="$(jsonfilter -s "$resp" -e '@.podkop_task.links[*]' 2>/dev/null || true)"
+	printf '%s' "$tid" >"$PODKOP_LAST_ID"
+	podkop_apply_task "$tid" "$sec" "$links"
+}
+
 heartbeat_loop() {
-	local interval
+	local interval had_result resp
 	interval="$(safe_num "$(uci_get heartbeat_interval 30)" 30)"
 	[ "$interval" -lt 10 ] && interval=10
 	while :; do
-		send_heartbeat >/dev/null 2>&1 || true
+		had_result=0
+		[ -s "$PODKOP_RESULT" ] && had_result=1
+		if resp="$(send_heartbeat 2>/dev/null)"; then
+			[ "$had_result" = 1 ] && rm -f "$PODKOP_RESULT"
+			podkop_handle_response "$resp" || true
+		fi
 		self_heal_check
 		self_heal_check_config
 		sleep "$interval"
