@@ -2064,6 +2064,7 @@ input,select{{min-width:0;border:1px solid var(--line);border-radius:8px;padding
     <input name="name" placeholder="Название роутера" required>
     <select name="role"><option value="node">node</option><option value="main">main</option></select>
     <input name="ssh_entry_port" placeholder="29080" inputmode="numeric" required>
+    <input name="entry_port" placeholder="web-порт (необязательно)" inputmode="numeric">
     <input name="vps_host" placeholder="VPS IP/domain" required>
     <button class="primary">Добавить</button>
   </form>
@@ -2211,6 +2212,10 @@ function render(list) {{
     const sshButton = sshReady
       ? `<a class="btn" href="${{escapeAttr(r.ssh_url || ('/ssh/' + encodeURIComponent(r.id) + '/'))}}" target="_blank" rel="noopener noreferrer">SSH</a>`
       : `<span class="btn disabled">SSH</span>`;
+    const webReady = online && Number(r.entry_port || 0) > 0;
+    const webButton = webReady
+      ? `<a class="btn" href="${{escapeAttr(r.access_url || ('/access/' + encodeURIComponent(r.id) + '/'))}}" target="_blank" rel="noopener noreferrer">Веб</a>`
+      : `<span class="btn disabled" title="${{Number(r.entry_port || 0) > 0 ? 'роутер оффлайн' : 'web-порт не задан: нажми Изменить'}}">Веб</span>`;
     const metricHtml = [
       metric('Модель', model, 'span2'),
       metric('Система', release),
@@ -2236,8 +2241,10 @@ function render(list) {{
       </div>
       <div class="actions">
         ${{sshButton}}
+        ${{webButton}}
         <a class="btn" href="${{escapeAttr(r.config_url)}}">Конфиг</a>
         <a class="btn" href="${{escapeAttr(r.xray_client_url)}}">Client JSON</a>
+        <button class="btn" data-edit="${{escapeAttr(r.id)}}">Изменить</button>
         <button class="btn" data-delete="${{escapeAttr(r.id)}}">Удалить</button>
       </div>
     </article>`;
@@ -2490,6 +2497,31 @@ cards.addEventListener('click', async (ev) => {{
     body.hidden = !body.hidden;
     ev.target.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
     ev.target.textContent = body.hidden ? 'Открыть' : 'Скрыть';
+    return;
+  }}
+  const editId = ev.target?.dataset?.edit;
+  if (editId) {{
+    const cur = (window.ROUTERS || []).find(r => String(r.id) === String(editId));
+    if (!cur) return;
+    const newName = prompt('Название роутера:', cur.name || cur.id);
+    if (newName === null) return;
+    const newWeb = prompt('Web-порт на VPS для веб-морды роутера (0 = выключить):', String(cur.entry_port || 0));
+    if (newWeb === null) return;
+    const webNum = Number(String(newWeb).trim() || 0);
+    if (!Number.isInteger(webNum) || webNum < 0 || webNum > 65535) {{
+      showRouterMsg('Web-порт должен быть числом от 0 до 65535.', true);
+      return;
+    }}
+    const body = new URLSearchParams({{name: newName.trim() || cur.id, entry_port: String(webNum)}});
+    const res = await fetch('/api/router/' + encodeURIComponent(editId) + '/update', {{method: 'POST', body}});
+    if (res.ok) {{
+      await loadRouters();
+      showRouterMsg(webNum !== Number(cur.entry_port || 0)
+        ? 'Сохранено. Чтобы web-канал заработал: «Обновить Xray CFG» → «Рестарт Xray VPS», затем на роутере выполни NDMS-remote pull-config и перезапусти агент.'
+        : 'Сохранено.');
+    }} else {{
+      showRouterMsg(await res.text(), true);
+    }}
     return;
   }}
   const id = ev.target?.dataset?.delete;
@@ -4544,6 +4576,42 @@ class Handler(BaseHTTPRequestHandler):
             with self.app.conn() as conn:
                 reorder_routers(conn, ordered_ids)
             self.send_json(200, {"ok": True})
+            return
+        if path.startswith("/api/router/") and path.endswith("/update"):
+            # Переименование и включение/выключение web-канала (entry_port)
+            # без удаления и повторного добавления роутера.
+            try:
+                router_id = urllib.parse.unquote(path.split("/")[3])
+                payload = self.read_payload()
+                with self.app.conn() as conn:
+                    current = get_router(conn, router_id)
+                    if not current:
+                        self.send_text(404, "router not found")
+                        return
+                    name = (payload.get("name") or "").strip() or current["name"] or router_id
+                    entry_raw = payload.get("entry_port")
+                    entry_port = int(entry_raw) if entry_raw not in (None, "") else int(current["entry_port"] or 0)
+                    if entry_port < 0 or entry_port > 65535:
+                        self.send_text(400, "entry_port должен быть от 0 до 65535")
+                        return
+                    if entry_port == 0 and int(current["ssh_entry_port"] or 0) <= 0:
+                        self.send_text(400, "нельзя выключить web-канал: у роутера не задан и SSH-порт")
+                        return
+                    if entry_port > 0:
+                        owner = get_router_by_any_port(conn, entry_port, router_id)
+                        if owner:
+                            self.send_text(409, f"порт {entry_port} уже занят роутером '{owner['id']}'. Выбери другой.")
+                            return
+                        if entry_port == int(current["ssh_entry_port"] or 0):
+                            self.send_text(409, "web-порт не может совпадать с SSH-портом этого же роутера")
+                            return
+                    # role передаём явно: upsert_router иначе сбросит его в "node".
+                    upsert_router(conn, {"id": router_id, "name": name, "role": current["role"], "entry_port": entry_port})
+                    row = get_router(conn, router_id)
+                    router = row_to_router(row)
+                self.send_json(200, {"ok": True, "router": router})
+            except Exception as exc:
+                self.send_text(400, str(exc))
             return
         if path.startswith("/api/router/") and path.endswith("/delete"):
             router_id = urllib.parse.unquote(path.split("/")[3])
