@@ -103,6 +103,21 @@ LOGIN_ATTEMPTS = {}
 LOGIN_ATTEMPTS_LOCK = threading.Lock()
 NOTIFICATIONS_MAX = 220
 LUCI_ABSOLUTE_ROOTS = ("/ubus", "/cgi-bin/luci", "/luci-static")
+# Всё, что принадлежит самому Hub. Любой другой абсолютный путь от открытой
+# через Hub веб-морды роутера (Keenetic: /rci/, /auth, /ci/, /chunk-*.js ...)
+# уходит на роутер — см. maybe_proxy_luci_absolute.
+HUB_OWN_EXACT = frozenset({
+    "", "/", "/health", "/login", "/logout", "/favicon.svg", "/favicon.ico", "/sw.js",
+    "/manifest.webmanifest",
+})
+HUB_OWN_PREFIXES = (
+    "/api/", "/router/", "/static/", "/ssh/", "/ssh-ws/", "/access/",
+    "/vps-terminal", "/.well-known/",
+)
+
+
+def is_hub_own_path(path):
+    return path in HUB_OWN_EXACT or any(path.startswith(prefix) for prefix in HUB_OWN_PREFIXES)
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 VPS_TERMINAL_ID = "__vps__"
 SSH_HTTP_SESSIONS = {}
@@ -3576,8 +3591,15 @@ class Handler(BaseHTTPRequestHandler):
         return urllib.parse.parse_qs(self.parsed().query)
 
     def maybe_proxy_luci_absolute(self, path):
-        if not any(path == root or path.startswith(root + "/") for root in LUCI_ABSOLUTE_ROOTS):
-            return False
+        luci = any(path == root or path.startswith(root + "/") for root in LUCI_ABSOLUTE_ROOTS)
+        if not luci:
+            # Веб Keenetic — одностраничное приложение: после загрузки оно
+            # обращается к API и ресурсам по абсолютным путям (/rci/, /auth,
+            # /chunk-*.js), а не под /access/<id>/. Такие запросы отдаём
+            # роутеру, но только для вошедшего админа и только если путь не
+            # принадлежит самому Hub.
+            if is_hub_own_path(path) or not self.admin_ok():
+                return False
         router_id = ""
         ref_path = urllib.parse.urlsplit(self.headers.get("Referer", "")).path
         parts = ref_path.split("/", 3)
