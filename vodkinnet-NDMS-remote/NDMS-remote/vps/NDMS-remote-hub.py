@@ -1658,7 +1658,18 @@ def make_router_conf(row, hub_url):
     router_id = clean_router_id(row["id"])
     reverse_tag = f"reverse-{router_id}"
     ssh_reverse_tag = f"{reverse_tag}-ssh"
-    admin_host = (row["admin_host"] or "").strip() or "127.0.0.1"
+    admin_host = (row["admin_host"] or "").strip()
+    # Веб NDMS (порт 80) на loopback роутера всегда отвечает 403, поэтому
+    # «пусто/127.0.0.1» для него значит «LAN-адрес самого роутера» — пишем
+    # пустой ADMIN_HOST, агент определит адрес сам (admin_host_effective).
+    # Loopback с другим портом оставляем как есть: это может быть сервис
+    # из Entware, а не веб NDMS.
+    if int(row["admin_port"] or 80) == 80 and (
+        not admin_host or admin_host == "localhost" or admin_host.startswith("127.")
+    ):
+        admin_host = ""
+    elif not admin_host:
+        admin_host = "127.0.0.1"
     ssh_host = (row["ssh_host"] or "").strip() or "127.0.0.1"
     entry_port = int(row["entry_port"] or 0)
     ssh_entry_port = int(row["ssh_entry_port"] or 0)
@@ -1871,12 +1882,12 @@ def strip_access_prefix(path, router_id):
     return path or "/"
 
 
-def rewrite_forward_url(value, router_id, port, netloc=None):
+def rewrite_forward_url(value, router_id, port):
     if not value:
         return value
     parsed = urllib.parse.urlsplit(value)
     path = strip_access_prefix(parsed.path, router_id)
-    return urllib.parse.urlunsplit(("http", netloc or f"127.0.0.1:{port}", path, parsed.query, parsed.fragment))
+    return urllib.parse.urlunsplit(("http", f"127.0.0.1:{port}", path, parsed.query, parsed.fragment))
 
 
 def ws_accept_value(key):
@@ -4710,9 +4721,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
         body = self.read_body() if self.command in ("POST", "PUT", "PATCH") else None
-        router_web_host = (row["admin_host"] or "").strip() or "127.0.0.1"
-        router_web_port = int(row["admin_port"] or 80)
-        backend_host = router_web_host if router_web_port == 80 else f"{router_web_host}:{router_web_port}"
         headers = {}
         skip = {"host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length", "accept-encoding"}
         for key, value in self.headers.items():
@@ -4723,14 +4731,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not value:
                     continue
             elif key.lower() == "referer":
-                value = rewrite_forward_url(value, router_id, port, backend_host)
+                value = rewrite_forward_url(value, router_id, port)
             elif key.lower() == "origin":
-                value = f"http://{backend_host}"
+                value = f"http://127.0.0.1:{port}"
             headers[key] = value
-        # Веб-сервер Keenetic отдаёт 403 на запросы, где Host не его LAN-адрес
-        # (защита от DNS-rebinding), поэтому представляемся адресом роутера,
-        # а не 127.0.0.1:<entry_port> туннеля.
-        headers["Host"] = backend_host
+        headers["Host"] = f"127.0.0.1:{port}"
         headers["Connection"] = "close"
         headers["X-Forwarded-Host"] = self.headers.get("Host", "")
         headers["X-Forwarded-Prefix"] = f"/access/{urllib.parse.quote(router_id)}"
@@ -4787,7 +4792,7 @@ class Handler(BaseHTTPRequestHandler):
                 if low in {"cache-control", "connection", "content-length", "content-type", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"}:
                     continue
                 if low == "location":
-                    value = rewrite_location(value, prefix, port, backend_host)
+                    value = rewrite_location(value, prefix, port)
                 if low == "set-cookie":
                     value = rewrite_cookie_path(value, "/")
                 resp_headers.append((key, value))
@@ -4824,13 +4829,10 @@ class Handler(BaseHTTPRequestHandler):
                 limiter.release()
 
 
-def rewrite_location(value, prefix, port, backend_host=None):
+def rewrite_location(value, prefix, port):
     if value.startswith("/"):
         return prefix + value
-    bases = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
-    if backend_host:
-        bases.append(f"http://{backend_host}")
-    for base in bases:
+    for base in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
         if value.startswith(base + "/"):
             return prefix + value[len(base):]
     return value

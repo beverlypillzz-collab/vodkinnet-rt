@@ -146,22 +146,61 @@ safe_num() {
 
 # --- generic-детекты устройства (без привязки к конкретной сборке/модели) --
 
+is_private_ipv4() {
+	case "$1" in
+		10.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|192.168.*) return 0 ;;
+	esac
+	return 1
+}
+
+# LAN-адрес самого роутера (тот, на котором слушает веб NDMS). Порядок:
+#   1) ndmc: адрес домашнего сегмента Bridge0 прямо из прошивки Keenetic;
+#   2) br0 через ip/ifconfig (в Entware `ip` может отсутствовать — поэтому
+#      ifconfig тоже пробуем);
+#   3) любой приватный адрес с «нормального» интерфейса;
+#   4) /proc/net/fib_trie — работает без ip/ifconfig/ndmc;
+#   5) 127.0.0.1 (веб NDMS на loopback отвечает 403 — см. admin_host_effective).
 lan_ip_default() {
 	local ip iface
+	if command -v ndmc >/dev/null 2>&1; then
+		ip="$(ndmc -c 'show interface Bridge0' 2>/dev/null | sed -n 's/^address:[[:space:]]*\([0-9][0-9.]*\)[[:space:]]*$/\1/p' | head -n1)"
+		if is_private_ipv4 "$ip"; then printf '%s' "$ip"; return 0; fi
+	fi
+	for iface in br0 br-lan; do
+		ip="$(ip -4 addr show "$iface" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -n1)"
+		[ -n "$ip" ] || ip="$(ifconfig "$iface" 2>/dev/null | sed -n -e 's/.*inet addr:\([0-9.]*\).*/\1/p' -e 's/.*inet \([0-9.]*\) .*/\1/p' | head -n1)"
+		if is_private_ipv4 "$ip"; then printf '%s' "$ip"; return 0; fi
+	done
 	for iface in $(ip -o -4 addr show 2>/dev/null | awk '{print $2}'); do
 		case "$iface" in
-			lo|ppp*|wan*|pppoe*|tun*|tap*|docker*|veth*) continue ;;
+			lo|ppp*|wan*|pppoe*|tun*|tap*|docker*|veth*|nwg*|wg*|opkgtun*|t2s*|ipsec*|l2tp*|gre*|sit*) continue ;;
 		esac
 		ip="$(ip -4 addr show "$iface" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -n1)"
-		case "$ip" in
-			10.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|192.168.*)
-				printf '%s' "$ip"
-				return 0
-				;;
-		esac
+		if is_private_ipv4 "$ip"; then printf '%s' "$ip"; return 0; fi
+	done
+	for ip in $(awk '/\|--/ {a=$2} /\/32 host LOCAL/ {print a}' /proc/net/fib_trie 2>/dev/null); do
+		if is_private_ipv4 "$ip"; then printf '%s' "$ip"; return 0; fi
 	done
 	ip="$(ip -4 addr show 2>/dev/null | awk '/inet /{print $2}' | grep -v '^127\.' | head -n1 | cut -d/ -f1)"
 	[ -n "$ip" ] && printf '%s' "$ip" || printf '127.0.0.1'
+}
+
+# Адрес, куда агент реально ходит за веб-мордой. Веб NDMS (порт 80) на
+# loopback всегда отвечает 403, поэтому пустой ADMIN_HOST и «127.0.0.1»
+# с портом 80 означают «мой LAN-адрес». Loopback с другим портом не
+# трогаем — это может быть осознанно проброшенный сервис из Entware.
+admin_host_effective() {
+	local host port
+	host="$(conf_get ADMIN_HOST '')"
+	port="$(conf_get ADMIN_PORT 80)"
+	case "$host" in
+		''|localhost|127.*)
+			if [ -z "$host" ] || [ "$port" = "80" ]; then
+				host="$(lan_ip_default)"
+			fi
+			;;
+	esac
+	printf '%s' "$host"
 }
 
 host_model() {
@@ -571,7 +610,7 @@ render_client_config() {
 	# (Entware), веб-морду NDMS через Hub вообще не выдаём".
 	uuid="$(conf_get VLESS_UUID '')"
 	reverse_tag="$(safe_id "$(conf_get REVERSE_TAG '')")"
-	admin_host="$(conf_get ADMIN_HOST "$(lan_ip_default)")"
+	admin_host="$(admin_host_effective)"
 	admin_port="$(conf_get ADMIN_PORT '')"
 	[ -n "$uuid" ] && [ -n "$admin_port" ] && admin_enabled=1 || admin_enabled=0
 
@@ -782,7 +821,7 @@ heartbeat_json() {
   "release": $(json_string "$(release_text)"),
   "hostname": $(json_string "$(hostname 2>/dev/null || printf keenetic)"),
   "public_url": $(json_string "$public_url"),
-  "admin_host": $(json_string "$(conf_get ADMIN_HOST "$(lan_ip_default)")"),
+  "admin_host": $(json_string "$(admin_host_effective)"),
   "admin_port": $(safe_num "$(conf_get ADMIN_PORT 80)" 80),
   "ssh_host": $(json_string "$(conf_get SSH_HOST "$(lan_ip_default)")"),
   "ssh_port": $(safe_num "$(conf_get SSH_PORT 22)" 22),
@@ -1011,7 +1050,7 @@ status() {
 	printf 'hub_url: %s\n' "$(conf_get HUB_URL '')"
 	printf 'vps_host: %s\n' "$(conf_get VPS_HOST '')"
 	printf 'vps_port: %s\n' "$(conf_get VPS_PORT 8444)"
-	printf 'admin: %s:%s\n' "$(conf_get ADMIN_HOST "$(lan_ip_default)")" "$(conf_get ADMIN_PORT 80)"
+	printf 'admin: %s:%s\n' "$(admin_host_effective)" "$(conf_get ADMIN_PORT 80)"
 	printf 'ssh: %s:%s\n' "$(conf_get SSH_HOST "$(lan_ip_default)")" "$(conf_get SSH_PORT 22)"
 	printf 'xray_bin: %s\n' "$(xray_bin_path 2>/dev/null || echo 'не найден')"
 	printf 'xray_config: %s\n' "$(conf_get XRAY_CONFIG /opt/etc/NDMS-remote/xray-client.json)"
