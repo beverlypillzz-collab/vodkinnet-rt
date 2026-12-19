@@ -1871,12 +1871,12 @@ def strip_access_prefix(path, router_id):
     return path or "/"
 
 
-def rewrite_forward_url(value, router_id, port):
+def rewrite_forward_url(value, router_id, port, netloc=None):
     if not value:
         return value
     parsed = urllib.parse.urlsplit(value)
     path = strip_access_prefix(parsed.path, router_id)
-    return urllib.parse.urlunsplit(("http", f"127.0.0.1:{port}", path, parsed.query, parsed.fragment))
+    return urllib.parse.urlunsplit(("http", netloc or f"127.0.0.1:{port}", path, parsed.query, parsed.fragment))
 
 
 def ws_accept_value(key):
@@ -3611,6 +3611,32 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return secrets.compare_digest(token, ssh_ws_token(self.app.session_token, router_id))
 
+    def agent_config_ok(self, path):
+        """Bearer-доступ агента к конфигу СВОЕГО роутера (/router/<id>/config).
+
+        Подходит персональный agent_token роутера. Общий токен флота принимаем
+        только для старых роутеров, у которых персонального токена ещё нет.
+        """
+        parts = path.strip("/").split("/")
+        if len(parts) != 3 or parts[0] != "router" or parts[2] != "config":
+            return False
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        token = auth[7:].strip()
+        try:
+            token.encode("ascii")
+        except UnicodeEncodeError:
+            return False
+        with self.app.conn() as conn:
+            row = get_router(conn, urllib.parse.unquote(parts[1]))
+        if not row:
+            return False
+        own = row["agent_token"] or ""
+        if own:
+            return secrets.compare_digest(token, own)
+        return secrets.compare_digest(token, self.app.agent_token)
+
     def agent_ok(self):
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
@@ -4318,6 +4344,11 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/access/"):
             self.proxy_access(path)
             return
+        if path.startswith("/router/") and path.endswith("/config") and self.agent_config_ok(path):
+            # `NDMS-remote pull-config` на роутере ходит сюда с Bearer-токеном
+            # агента, а не с cookie админа — раньше получал 401.
+            self.router_asset(path)
+            return
         if self.maybe_proxy_luci_absolute(path):
             return
         if not self.require_admin():
@@ -4679,6 +4710,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
         body = self.read_body() if self.command in ("POST", "PUT", "PATCH") else None
+        router_web_host = (row["admin_host"] or "").strip() or "127.0.0.1"
+        router_web_port = int(row["admin_port"] or 80)
+        backend_host = router_web_host if router_web_port == 80 else f"{router_web_host}:{router_web_port}"
         headers = {}
         skip = {"host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length", "accept-encoding"}
         for key, value in self.headers.items():
@@ -4689,11 +4723,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not value:
                     continue
             elif key.lower() == "referer":
-                value = rewrite_forward_url(value, router_id, port)
+                value = rewrite_forward_url(value, router_id, port, backend_host)
             elif key.lower() == "origin":
-                value = f"http://127.0.0.1:{port}"
+                value = f"http://{backend_host}"
             headers[key] = value
-        headers["Host"] = f"127.0.0.1:{port}"
+        # Веб-сервер Keenetic отдаёт 403 на запросы, где Host не его LAN-адрес
+        # (защита от DNS-rebinding), поэтому представляемся адресом роутера,
+        # а не 127.0.0.1:<entry_port> туннеля.
+        headers["Host"] = backend_host
         headers["Connection"] = "close"
         headers["X-Forwarded-Host"] = self.headers.get("Host", "")
         headers["X-Forwarded-Prefix"] = f"/access/{urllib.parse.quote(router_id)}"
@@ -4750,7 +4787,7 @@ class Handler(BaseHTTPRequestHandler):
                 if low in {"cache-control", "connection", "content-length", "content-type", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade"}:
                     continue
                 if low == "location":
-                    value = rewrite_location(value, prefix, port)
+                    value = rewrite_location(value, prefix, port, backend_host)
                 if low == "set-cookie":
                     value = rewrite_cookie_path(value, "/")
                 resp_headers.append((key, value))
@@ -4787,10 +4824,13 @@ class Handler(BaseHTTPRequestHandler):
                 limiter.release()
 
 
-def rewrite_location(value, prefix, port):
+def rewrite_location(value, prefix, port, backend_host=None):
     if value.startswith("/"):
         return prefix + value
-    for base in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+    bases = [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+    if backend_host:
+        bases.append(f"http://{backend_host}")
+    for base in bases:
         if value.startswith(base + "/"):
             return prefix + value[len(base):]
     return value
